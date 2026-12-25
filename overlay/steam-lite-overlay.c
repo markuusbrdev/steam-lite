@@ -586,9 +586,70 @@ static void signal_cgroup_game_procs(const Config *cfg, int sig) {
     fclose(f);
 }
 
+static void signal_descendants(pid_t root_pid, pid_t self, pid_t supervisor, int sig) {
+    if (root_pid <= 1) return;
+    pid_t pids[512];
+    pid_t ppids[512];
+    int count = 0;
+
+    DIR *dir = opendir("/proc");
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && count < 512) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        pid_t p = (pid_t)atoi(ent->d_name);
+        if (p <= 1 || p == self || p == supervisor) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/status", (int)p);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        char line[128];
+        pid_t pp = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "PPid:", 5) == 0) {
+                pp = (pid_t)atoi(line + 5);
+                break;
+            }
+        }
+        fclose(f);
+        pids[count] = p;
+        ppids[count] = pp;
+        count++;
+    }
+    closedir(dir);
+
+    bool marked[512] = {0};
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < count; i++) {
+            if (marked[i]) continue;
+            if (ppids[i] == root_pid) {
+                marked[i] = true;
+                changed = true;
+                continue;
+            }
+            for (int j = 0; j < count; j++) {
+                if (marked[j] && ppids[i] == pids[j]) {
+                    marked[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (marked[i]) kill(pids[i], sig);
+    }
+}
+
 static void terminate_game(const Config *cfg) {
+    pid_t self = getpid();
     if (cfg->game_pgid > 1) kill(-cfg->game_pgid, SIGTERM);
-    if (cfg->game_pid > 1) kill(cfg->game_pid, SIGTERM);
+    if (cfg->game_pid > 1) {
+        signal_descendants(cfg->game_pid, self, cfg->supervisor_pid, SIGTERM);
+        kill(cfg->game_pid, SIGTERM);
+    }
     signal_cgroup_game_procs(cfg, SIGTERM);
 
     for (int i = 0; i < 30; i++) {
@@ -597,7 +658,10 @@ static void terminate_game(const Config *cfg) {
     }
 
     if (cfg->game_pgid > 1) kill(-cfg->game_pgid, SIGKILL);
-    if (cfg->game_pid > 1) kill(cfg->game_pid, SIGKILL);
+    if (cfg->game_pid > 1) {
+        signal_descendants(cfg->game_pid, self, cfg->supervisor_pid, SIGKILL);
+        kill(cfg->game_pid, SIGKILL);
+    }
     signal_cgroup_game_procs(cfg, SIGKILL);
 }
 

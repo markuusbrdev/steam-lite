@@ -39,18 +39,22 @@ steam_unit_active() {
 }
 
 VESKTOP_MASKED=0
+STEAMCORD_PAUSED=0
 
 close_discord_apps() {
     local uid had_any=0
     uid="$(id -u)"
 
-    # Mascara steamcord-vesktop.service em runtime para o Steamcord não relançar o Vesktop durante o jogo
-    # (o --runtime some automaticamente no reboot em caso de queda de energia)
+    # Pausa temporariamente o watchdog do plugin Steamcord (SIGSTOP) para ele não relançar
+    # o Vesktop 2 segundos depois — sem tocar no WebSocket do Decky Loader!
+    if pgrep -u "$uid" -f 'homebrew/plugins/Steamcord/main\.py' >/dev/null 2>&1; then
+        pkill -u "$uid" -STOP -f 'homebrew/plugins/Steamcord/main\.py' 2>/dev/null || true
+        STEAMCORD_PAUSED=1
+    fi
+
     if systemctl --user is-active --quiet steamcord-vesktop.service 2>/dev/null || \
        pgrep -u "$uid" -f '(/vesktop|vesktop\.asar)' >/dev/null 2>&1; then
         had_any=1
-        env -u LD_PRELOAD systemctl --user mask --runtime steamcord-vesktop.service >> "$LOG_FILE" 2>&1 || true
-        VESKTOP_MASKED=1
         env -u LD_PRELOAD systemctl --user stop steamcord-vesktop.service >> "$LOG_FILE" 2>&1 || true
         env -u LD_PRELOAD systemctl --user stop app-vesktop.slice >> "$LOG_FILE" 2>&1 || true
     fi
@@ -66,15 +70,19 @@ close_discord_apps() {
     fi
 
     if [[ "$had_any" == "1" ]]; then
-        log "Discord / Vesktop encerrado (steamcord-vesktop mascarado em runtime durante o jogo)."
+        log "Discord / Vesktop encerrado (watchdog do Steamcord pausado durante o jogo)."
     fi
 }
 
 restore_discord_mask() {
+    if [[ "$STEAMCORD_PAUSED" == "1" ]]; then
+        pkill -u "$(id -u)" -CONT -f 'homebrew/plugins/Steamcord/main\.py' 2>/dev/null || true
+        STEAMCORD_PAUSED=0
+        log "Steamcord retomado (reabrirá o Vesktop automaticamente)."
+    fi
     if [[ "$VESKTOP_MASKED" == "1" ]]; then
         env -u LD_PRELOAD systemctl --user unmask --runtime steamcord-vesktop.service >> "$LOG_FILE" 2>&1 || true
         VESKTOP_MASKED=0
-        log "steamcord-vesktop.service desmascarado (Steamcord pode reabrir normalmente)."
     fi
 }
 
@@ -207,43 +215,29 @@ PYEOF
         FREE_MB="$(awk '/MemAvailable/ {printf "%.0f", $2/1024}' /proc/meminfo)"
         log "Modo Híbrido pronto. RAM disponível: ${FREE_MB} MB"
 
-        # 2. Inicia o jogo em seu próprio scope systemd isolado preservando Steam / GreenVapor / Proton
-        GAME_SCOPE_UNIT="steam-lite-game-${GAME_APPID:-0}"
-        env -u LD_PRELOAD systemctl --user reset-failed "${GAME_SCOPE_UNIT}.scope" 2>/dev/null || true
-        if command -v systemd-run >/dev/null 2>&1; then
-            systemd-run --user --scope --quiet --unit="$GAME_SCOPE_UNIT" -- "$@" &
-            GAME_PID=$!
-        else
-            "$@" &
-            GAME_PID=$!
-        fi
+        # 2. Inicia o jogo diretamente na árvore/cgroup nativo da Steam (mantém botão Home,
+        #    overlay da Steam, GreenVapor e Steam Input 100% intactos!)
+        "$@" &
+        GAME_PID=$!
 
         cat > "$STATE_DIR/active.json" <<EOF
 {"mode": "hybrid", "name": $(env -u LD_PRELOAD python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$GAME_NAME"), "appid": "$GAME_APPID", "game_pid": $GAME_PID, "supervisor_pid": $$}
 EOF
 
         # 3. Sobe o overlay leve em modo --hybrid (Start+L3, Start+R3 ou F12; Home fica 100% livre p/ Steam)
-        sleep 0.3
-        GAME_CGROUP_REL="$(awk -F: '$1=="0"{print $3; exit}' "/proc/$GAME_PID/cgroup" 2>/dev/null || true)"
-        CGROUP_PROCS=""
-        if [[ -n "$GAME_CGROUP_REL" && "$GAME_CGROUP_REL" != *"steam-launcher.service"* && -r "/sys/fs/cgroup${GAME_CGROUP_REL}/cgroup.procs" ]]; then
-            CGROUP_PROCS="/sys/fs/cgroup${GAME_CGROUP_REL}/cgroup.procs"
-        fi
-
         if [[ -x "$OVERLAY_BIN" ]]; then
             OVERLAY_ARGS=(
                 --hybrid
                 --game-pid "$GAME_PID"
+                --game-pgid 0
                 --game-name "$GAME_NAME"
                 --steam-gameid "$STEAM_GAMEID"
                 --game-display "$GAME_DISPLAY"
                 --screenshot-helper "$SCREENSHOT_HELPER"
+                --supervisor-pid "$$"
             )
             if [[ "$KEEP_MANGOAPP" == "1" && -n "${MANGOHUD_CONFIGFILE:-}" ]]; then
                 OVERLAY_ARGS+=(--mango-file "$MANGOHUD_CONFIGFILE")
-            fi
-            if [[ -n "$CGROUP_PROCS" ]]; then
-                OVERLAY_ARGS+=(--cgroup-procs "$CGROUP_PROCS" --supervisor-pid "$$")
             fi
             env -u LD_PRELOAD DISPLAY="$UI_DISPLAY" "$OVERLAY_BIN" "${OVERLAY_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
             OVERLAY_PID=$!
