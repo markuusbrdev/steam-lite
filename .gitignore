@@ -1,0 +1,11 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Binário C compilado (gerado pelo Makefile / install.sh)
+overlay/steam-lite-overlay
+
+# Arquivos temporários / backup
+*.tmp
+*.bak
+.DS_Store

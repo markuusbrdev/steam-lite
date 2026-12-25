@@ -1,0 +1,653 @@
+#!/usr/bin/env bash
+# steam-lite-run
+# Wrapper universal de lançamento para o Decky Lite (Steam, GreenVapor, Não-Steam, Emuladores, Heroic).
+#
+# Dois modos suportados (configuráveis por jogo no painel do Decky Lite):
+#   - Modo Híbrido ("hybrid" — padrão para jogos Steam / GreenVapor):
+#       100% estável: NÃO mexe na Steam, NÃO usa memory.high/zswap e NÃO disputa WebSocket com o Decky.
+#       Fecha aplicativos pesados em segundo plano (ex.: Discord / Vesktop do Steamcord via
+#       `mask --runtime steamcord-vesktop.service`, liberando ~1,1 GB reais sem conflito, e
+#       opcionalmente navegadores), roda o overlay leve (--hybrid: Start+L3 / Start+R3 / F12,
+#       PrintScreen, áudio, MangoHud, painel de RAM e alerta < 300 MB) e restaura tudo ao sair.
+#
+#   - Modo Completo ("full" — padrão para Emuladores, Heroic, Não-Steam DRM-free):
+#       Desacopla via systemd-run --user, fecha a Steam com `mask --runtime` (sem tocar no
+#       greenvapor-gamemode.conf), desativa todos os plugins do Decky + Vesktop (~2,5–3,5 GB livres!),
+#       ajusta a resolução nativa no Gamescope e roda o overlay leve completo (Home/PS e F12).
+
+set -u
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+STATE_DIR="$RUNTIME_DIR/steam-lite"
+SHARE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/steam-lite"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/steam-lite"
+SETTINGS_FILE="$CONFIG_DIR/settings.json"
+LOG_FILE="$SHARE_DIR/session.log"
+NOTICE_FILE="$SHARE_DIR/last_notice.json"
+OVERLAY_BIN="${STEAM_LITE_OVERLAY_BIN:-$HOME/.local/bin/steam-lite-overlay}"
+DECKY_HELPER="${STEAM_LITE_DECKY_HELPER:-$HOME/.local/bin/steam-lite-decky.py}"
+SCREENSHOT_HELPER="${STEAM_LITE_SCREENSHOT_HELPER:-$HOME/.local/bin/steam-lite-screenshot.py}"
+
+mkdir -p "$STATE_DIR" "$SHARE_DIR"
+
+log() {
+    printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+steam_unit_active() {
+    [[ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" == "active" ]]
+}
+
+VESKTOP_MASKED=0
+
+close_discord_apps() {
+    local uid had_any=0
+    uid="$(id -u)"
+
+    # Mascara steamcord-vesktop.service em runtime para o Steamcord não relançar o Vesktop durante o jogo
+    # (o --runtime some automaticamente no reboot em caso de queda de energia)
+    if systemctl --user is-active --quiet steamcord-vesktop.service 2>/dev/null || \
+       pgrep -u "$uid" -f '(/vesktop|vesktop\.asar)' >/dev/null 2>&1; then
+        had_any=1
+        env -u LD_PRELOAD systemctl --user mask --runtime steamcord-vesktop.service >> "$LOG_FILE" 2>&1 || true
+        VESKTOP_MASKED=1
+        env -u LD_PRELOAD systemctl --user stop steamcord-vesktop.service >> "$LOG_FILE" 2>&1 || true
+        env -u LD_PRELOAD systemctl --user stop app-vesktop.slice >> "$LOG_FILE" 2>&1 || true
+    fi
+
+    if pgrep -u "$uid" -f '(/vesktop|/discord|vesktop\.asar|/Discord)' >/dev/null 2>&1; then
+        had_any=1
+        pkill -u "$uid" -TERM -f '(/vesktop|/discord|vesktop\.asar|/Discord)' 2>/dev/null || true
+        for _ in $(seq 1 8); do
+            pgrep -u "$uid" -f '(/vesktop|/discord|vesktop\.asar|/Discord)' >/dev/null 2>&1 || break
+            sleep 0.25
+        done
+        pkill -u "$uid" -KILL -f '(/vesktop|/discord|vesktop\.asar|/Discord)' 2>/dev/null || true
+    fi
+
+    if [[ "$had_any" == "1" ]]; then
+        log "Discord / Vesktop encerrado (steamcord-vesktop mascarado em runtime durante o jogo)."
+    fi
+}
+
+restore_discord_mask() {
+    if [[ "$VESKTOP_MASKED" == "1" ]]; then
+        env -u LD_PRELOAD systemctl --user unmask --runtime steamcord-vesktop.service >> "$LOG_FILE" 2>&1 || true
+        VESKTOP_MASKED=0
+        log "steamcord-vesktop.service desmascarado (Steamcord pode reabrir normalmente)."
+    fi
+}
+
+close_browser_apps() {
+    local uid had_any=0
+    uid="$(id -u)"
+    for pat in '(^|/)(firefox|firefox-bin)$' '(^|/)(chrome|chromium|brave|msedge|vivaldi-bin)$'; do
+        if pgrep -u "$uid" -f "$pat" >/dev/null 2>&1; then
+            had_any=1
+            pkill -u "$uid" -TERM -f "$pat" 2>/dev/null || true
+        fi
+    done
+    if [[ "$had_any" == "1" ]]; then
+        sleep 1
+        log "Navegadores em segundo plano sinalizados para fechamento."
+    fi
+}
+
+# ==============================================================================
+# MODO 1: INVOCAÇÃO INICIAL PELA STEAM (ou shell)
+# ==============================================================================
+if [[ "${1:-}" != "--detached" ]]; then
+    if [[ $# -eq 0 ]]; then
+        echo "Uso: steam-lite-run <comando> [args...]" >&2
+        exit 1
+    fi
+
+    eval "$(env -u LD_PRELOAD python3 - "$SETTINGS_FILE" "$@" <<'PYEOF'
+import json, os, shlex, sys
+from pathlib import Path
+
+settings_path = Path(sys.argv[1])
+argv = sys.argv[2:]
+env = os.environ
+
+appid = str(env.get("SteamAppId") or env.get("STEAM_COMPAT_APP_ID") or env.get("SteamGameId") or "0")
+steam_gameid = str(env.get("SteamGameId") or appid or "0")
+if steam_gameid.isdigit() and 2147483648 <= int(steam_gameid) <= 0xFFFFFFFF:
+    steam_gameid = str((int(steam_gameid) << 32) | 0x02000000)
+
+cfg = {}
+if settings_path.is_file():
+    try:
+        cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+
+managed = cfg.get("managed_games", {})
+entry = managed.get(appid) or managed.get(steam_gameid) or {}
+
+game_name = str(entry.get("name") or "")
+if not game_name:
+    for tok in reversed(argv):
+        if tok.lower().endswith((".exe", ".sh", ".x86_64", ".appimage")):
+            game_name = Path(tok).stem
+            break
+    if not game_name and argv:
+        game_name = Path(argv[0]).name
+
+mode = str(entry.get("mode") or "").lower()
+if mode not in ("hybrid", "full"):
+    is_steam_native = appid.isdigit() and 0 < int(appid) < 2147483648
+    mode = "hybrid" if is_steam_native else "full"
+
+def emit(k, v):
+    print(f"{k}={shlex.quote(str(v))}")
+
+emit("GAME_MODE", mode)
+emit("GAME_NAME", game_name or "Decky Lite Game")
+emit("GAME_APPID", appid)
+emit("STEAM_GAMEID", steam_gameid)
+emit("CLOSE_DISCORD", "1" if cfg.get("close_discord", True) else "0")
+emit("CLOSE_BROWSERS", "1" if cfg.get("close_browsers", False) else "0")
+emit("KEEP_MANGOAPP", "1" if cfg.get("keep_mangoapp", True) else "0")
+PYEOF
+)"
+
+    # ==========================================================================
+    # RAMO A: MODO HÍBRIDO SEGURO (Steam + Decky intocados; fecha apps pesados como Vesktop)
+    # ==========================================================================
+    if [[ "$GAME_MODE" == "hybrid" ]]; then
+        exec 9>"$STATE_DIR/session.lock"
+        if ! flock -n 9; then
+            log "Outra sessão Decky Lite ativa; executando jogo diretamente (pass-through)."
+            exec "$@"
+        fi
+
+        log "=== Iniciando Modo Híbrido (seguro) para '$GAME_NAME' (appid=$GAME_APPID) ==="
+        rm -f "$NOTICE_FILE"
+
+        UI_DISPLAY="${DISPLAY:-:0}"
+        GAME_DISPLAY="$UI_DISPLAY"
+        if [[ -f "$RUNTIME_DIR/gamescope-environment" ]]; then
+            G_MANGO="$(sed -n 's/^MANGOHUD_CONFIGFILE=//p' "$RUNTIME_DIR/gamescope-environment" 2>/dev/null | head -n 1 || true)"
+            G_UIDISP="$(sed -n 's/^DISPLAY=//p' "$RUNTIME_DIR/gamescope-environment" 2>/dev/null | head -n 1 || true)"
+            [[ -n "$G_MANGO" && -z "${MANGOHUD_CONFIGFILE:-}" ]] && export MANGOHUD_CONFIGFILE="$G_MANGO"
+            [[ -n "$G_UIDISP" ]] && UI_DISPLAY="$G_UIDISP"
+        fi
+        if [[ "$UI_DISPLAY" == ":0" && -S "/tmp/.X11-unix/X1" && "$GAME_DISPLAY" == ":0" ]]; then
+            GAME_DISPLAY=":1"
+        fi
+
+        OVERLAY_PID=0
+        GAME_PID=0
+        HYBRID_CLEANED=0
+
+        cleanup_hybrid() {
+            [[ "$HYBRID_CLEANED" == "1" ]] && return
+            HYBRID_CLEANED=1
+            log "Encerrando Modo Híbrido de '$GAME_NAME'..."
+
+            if [[ "$OVERLAY_PID" -gt 1 ]] && kill -0 "$OVERLAY_PID" 2>/dev/null; then
+                kill -TERM "$OVERLAY_PID" 2>/dev/null || true
+            fi
+            rm -f "$STATE_DIR/active.json"
+            restore_discord_mask
+            log "=== Modo Híbrido encerrado ==="
+        }
+        trap cleanup_hybrid EXIT
+        trap 'trap - EXIT; cleanup_hybrid; exit 143' TERM INT HUP
+
+        # 1. Fecha apps pesados em segundo plano (sem mexer na Steam nem no WebSocket do Decky!)
+        if [[ "$CLOSE_DISCORD" == "1" ]]; then
+            close_discord_apps
+        fi
+        if [[ "$CLOSE_BROWSERS" == "1" ]]; then
+            close_browser_apps
+        fi
+
+        FREE_MB="$(awk '/MemAvailable/ {printf "%.0f", $2/1024}' /proc/meminfo)"
+        log "Modo Híbrido pronto. RAM disponível: ${FREE_MB} MB"
+
+        # 2. Inicia o jogo em seu próprio scope systemd isolado preservando Steam / GreenVapor / Proton
+        GAME_SCOPE_UNIT="steam-lite-game-${GAME_APPID:-0}"
+        env -u LD_PRELOAD systemctl --user reset-failed "${GAME_SCOPE_UNIT}.scope" 2>/dev/null || true
+        if command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --user --scope --quiet --unit="$GAME_SCOPE_UNIT" -- "$@" &
+            GAME_PID=$!
+        else
+            "$@" &
+            GAME_PID=$!
+        fi
+
+        cat > "$STATE_DIR/active.json" <<EOF
+{"mode": "hybrid", "name": $(env -u LD_PRELOAD python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$GAME_NAME"), "appid": "$GAME_APPID", "game_pid": $GAME_PID, "supervisor_pid": $$}
+EOF
+
+        # 3. Sobe o overlay leve em modo --hybrid (Start+L3, Start+R3 ou F12; Home fica 100% livre p/ Steam)
+        sleep 0.3
+        GAME_CGROUP_REL="$(awk -F: '$1=="0"{print $3; exit}' "/proc/$GAME_PID/cgroup" 2>/dev/null || true)"
+        CGROUP_PROCS=""
+        if [[ -n "$GAME_CGROUP_REL" && "$GAME_CGROUP_REL" != *"steam-launcher.service"* && -r "/sys/fs/cgroup${GAME_CGROUP_REL}/cgroup.procs" ]]; then
+            CGROUP_PROCS="/sys/fs/cgroup${GAME_CGROUP_REL}/cgroup.procs"
+        fi
+
+        if [[ -x "$OVERLAY_BIN" ]]; then
+            OVERLAY_ARGS=(
+                --hybrid
+                --game-pid "$GAME_PID"
+                --game-name "$GAME_NAME"
+                --steam-gameid "$STEAM_GAMEID"
+                --game-display "$GAME_DISPLAY"
+                --screenshot-helper "$SCREENSHOT_HELPER"
+            )
+            if [[ "$KEEP_MANGOAPP" == "1" && -n "${MANGOHUD_CONFIGFILE:-}" ]]; then
+                OVERLAY_ARGS+=(--mango-file "$MANGOHUD_CONFIGFILE")
+            fi
+            if [[ -n "$CGROUP_PROCS" ]]; then
+                OVERLAY_ARGS+=(--cgroup-procs "$CGROUP_PROCS" --supervisor-pid "$$")
+            fi
+            env -u LD_PRELOAD DISPLAY="$UI_DISPLAY" "$OVERLAY_BIN" "${OVERLAY_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+            OVERLAY_PID=$!
+            log "Overlay leve (Híbrido) iniciado (PID=$OVERLAY_PID — use Start+L3, Start+R3 ou F12)"
+        fi
+
+        wait "$GAME_PID"
+        GAME_RC=$?
+        log "Jogo '$GAME_NAME' (Modo Híbrido) encerrou com status $GAME_RC."
+        exit "$GAME_RC"
+    fi
+
+    # ==========================================================================
+    # RAMO B: MODO COMPLETO (Fecha Steam + Plugins Decky + Vesktop; desacoplado)
+    # ==========================================================================
+    if ! steam_unit_active; then
+        log "Desktop/sem steam-launcher.service ativo: pass-through direto para: $1"
+        exec "$@"
+    fi
+
+    exec 9>"$STATE_DIR/session.lock"
+    if ! flock -n 9; then
+        log "Outra sessão Decky Lite já está ativa; abortando lançamento duplicado."
+        exit 1
+    fi
+
+    SPEC_FILE="$(mktemp "$STATE_DIR/launch_XXXXXX.json")"
+    export STEAM_LITE_SETTINGS_FILE="$SETTINGS_FILE"
+    export STEAM_LITE_SPEC_FILE="$SPEC_FILE"
+
+    env -u LD_PRELOAD python3 - "$@" <<'PYEOF'
+import json, os, sys
+from pathlib import Path
+
+argv = list(sys.argv[1:])
+while len(argv) >= 2:
+    b0 = os.path.basename(argv[0])
+    if b0 in ("steam-launch-wrapper", "reaper") and "--" in argv:
+        idx = argv.index("--")
+        if idx + 1 < len(argv):
+            argv = argv[idx + 1 :]
+            continue
+    break
+
+env = dict(os.environ)
+for drop in ("STEAM_LITE_DETACHED", "STEAM_LITE_SETTINGS_FILE", "STEAM_LITE_SPEC_FILE"):
+    env.pop(drop, None)
+
+ld_preload = env.get("LD_PRELOAD", "")
+if ld_preload:
+    parts = [p for p in ld_preload.split(":") if p and "gameoverlayrenderer" not in os.path.basename(p)]
+    if parts:
+        env["LD_PRELOAD"] = ":".join(parts)
+    else:
+        env.pop("LD_PRELOAD", None)
+
+appid = str(env.get("SteamAppId") or env.get("STEAM_COMPAT_APP_ID") or env.get("SteamGameId") or "0")
+steam_gameid = str(env.get("SteamGameId") or appid or "0")
+if steam_gameid.isdigit() and 2147483648 <= int(steam_gameid) <= 0xFFFFFFFF:
+    steam_gameid = str((int(steam_gameid) << 32) | 0x02000000)
+
+game_name = ""
+settings_path = Path(os.environ.get("STEAM_LITE_SETTINGS_FILE", ""))
+if settings_path.is_file():
+    try:
+        cfg = json.loads(settings_path.read_text(encoding="utf-8"))
+        managed = cfg.get("managed_games", {})
+        if appid in managed and managed[appid].get("name"):
+            game_name = str(managed[appid]["name"])
+    except Exception:
+        pass
+
+if not game_name:
+    for tok in reversed(argv):
+        if tok.lower().endswith((".exe", ".sh", ".x86_64", ".appimage")):
+            game_name = Path(tok).stem
+            break
+    if not game_name and argv:
+        game_name = Path(argv[0]).name
+
+spec = {
+    "argv": argv,
+    "cwd": os.getcwd(),
+    "env": env,
+    "appid": appid,
+    "steam_gameid": steam_gameid,
+    "name": game_name or "Decky Lite Game",
+}
+
+Path(os.environ["STEAM_LITE_SPEC_FILE"]).write_text(
+    json.dumps(spec, ensure_ascii=False), encoding="utf-8"
+)
+PYEOF
+
+    if [[ ! -s "$SPEC_FILE" ]]; then
+        log "ERRO: falha ao gerar $SPEC_FILE; executando jogo normalmente."
+        rm -f "$SPEC_FILE"
+        exec 9>&-
+        exec "$@"
+    fi
+
+    exec 9>&-
+    env -u LD_PRELOAD systemctl --user reset-failed steam-lite-session.service 2>/dev/null || true
+
+    log "=== Desacoplando lançamento (Modo Completo) para steam-lite-session.service ($SPEC_FILE) ==="
+    exec env -u LD_PRELOAD systemd-run --user \
+        --collect \
+        --quiet \
+        --no-block \
+        --unit=steam-lite-session \
+        -p OOMPolicy=continue \
+        -E STEAM_LITE_DETACHED=1 \
+        "$0" --detached "$SPEC_FILE"
+fi
+
+# ==============================================================================
+# MODO 2: SUPERVISOR DESACOPLADO DO MODO COMPLETO (steam-lite-session.service)
+# ==============================================================================
+SPEC_FILE="${2:-}"
+if [[ -z "$SPEC_FILE" || ! -f "$SPEC_FILE" ]]; then
+    log "ERRO: arquivo de spec ausente ($SPEC_FILE)"
+    exit 1
+fi
+
+exec 9>"$STATE_DIR/session.lock"
+if ! flock -w 5 9; then
+    log "ERRO: não conseguiu adquirir session.lock"
+    rm -f "$SPEC_FILE"
+    exit 1
+fi
+
+log "=== Iniciando sessão Decky Lite (Modo Completo, PID=$$) ==="
+rm -f "$NOTICE_FILE"
+
+if [[ -f "$RUNTIME_DIR/gamescope-environment" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$RUNTIME_DIR/gamescope-environment" || true
+    set +a
+fi
+
+UI_DISPLAY="${DISPLAY:-:0}"
+GAME_DISPLAY="$UI_DISPLAY"
+if [[ "$UI_DISPLAY" == ":0" && -S "/tmp/.X11-unix/X1" ]]; then
+    GAME_DISPLAY=":1"
+fi
+
+eval "$(python3 - "$SPEC_FILE" "$SETTINGS_FILE" <<'PYEOF'
+import json, shlex, sys
+from pathlib import Path
+
+spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+cfg = {}
+sp = Path(sys.argv[2])
+if sp.is_file():
+    try:
+        cfg = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+
+def emit(k, v):
+    print(f"{k}={shlex.quote(str(v))}")
+
+emit("GAME_NAME", spec.get("name", "Decky Lite Game"))
+emit("GAME_APPID", spec.get("appid", "0"))
+emit("STEAM_GAMEID", spec.get("steam_gameid", spec.get("appid", "0")))
+emit("DISABLE_DECKY", "1" if cfg.get("disable_decky_plugins", True) else "0")
+emit("CLOSE_DISCORD", "1" if cfg.get("close_discord", True) else "0")
+emit("CLOSE_BROWSERS", "1" if cfg.get("close_browsers", False) else "0")
+emit("KEEP_MANGOAPP", "1" if cfg.get("keep_mangoapp", True) else "0")
+PYEOF
+)"
+
+FOCUS_APPID="$GAME_APPID"
+if ! [[ "$FOCUS_APPID" =~ ^[1-9][0-9]*$ ]]; then
+    FOCUS_APPID="424299"
+fi
+
+SELF_CGROUP_REL="$(awk -F: '$1=="0"{print $3; exit}' /proc/self/cgroup 2>/dev/null || true)"
+CGROUP_PROCS=""
+if [[ -n "$SELF_CGROUP_REL" && -r "/sys/fs/cgroup${SELF_CGROUP_REL}/cgroup.procs" ]]; then
+    CGROUP_PROCS="/sys/fs/cgroup${SELF_CGROUP_REL}/cgroup.procs"
+fi
+
+OVERLAY_PID=0
+GAME_PID=0
+STEAM_MASKED=0
+MANGO_STOPPED=0
+DECKY_DISABLED=0
+RESTORED=0
+GAME_LOG_TMP="$(mktemp "$STATE_DIR/game_out_XXXXXX.log")"
+
+restore_session() {
+    [[ "$RESTORED" == "1" ]] && return
+    RESTORED=1
+    log "Encerrando sessão Decky Lite e restaurando Steam + Decky..."
+
+    if [[ "$OVERLAY_PID" -gt 1 ]] && kill -0 "$OVERLAY_PID" 2>/dev/null; then
+        kill -TERM "$OVERLAY_PID" 2>/dev/null || true
+    fi
+
+    if [[ -n "${MANGOHUD_CONFIGFILE:-}" && -w "$MANGOHUD_CONFIGFILE" ]]; then
+        echo "no_display" > "$MANGOHUD_CONFIGFILE" || true
+    fi
+
+    rm -f "$SPEC_FILE" "$STATE_DIR/active.json" "$GAME_LOG_TMP"
+
+    systemd-run --user --collect --quiet /bin/sh -c '
+        decky_disabled="$1"
+        decky_helper="$2"
+        steam_masked="$3"
+        mango_stopped="$4"
+        vesktop_masked="$5"
+        log_file="$6"
+
+        if [ "$vesktop_masked" = "1" ]; then
+            systemctl --user unmask --runtime steamcord-vesktop.service >> "$log_file" 2>&1 || true
+        fi
+        if [ "$decky_disabled" = "1" ] && [ -x "$decky_helper" ]; then
+            timeout 60 python3 "$decky_helper" enable >> "$log_file" 2>&1 || true
+        fi
+        if [ "$steam_masked" = "1" ]; then
+            systemctl --user unmask --runtime steam-launcher.service >> "$log_file" 2>&1 || true
+            systemctl --user start steam-launcher.service >> "$log_file" 2>&1 || true
+        fi
+        if [ "$mango_stopped" = "1" ]; then
+            systemctl --user start gamescope-mangoapp.service >> "$log_file" 2>&1 || true
+        fi
+    ' sh "$DECKY_DISABLED" "$DECKY_HELPER" "$STEAM_MASKED" "$MANGO_STOPPED" "$VESKTOP_MASKED" "$LOG_FILE"
+
+    log "=== Sessão Decky Lite encerrada (restauração disparada) ==="
+}
+
+trap restore_session EXIT
+trap 'trap - EXIT; restore_session; exit 143' TERM INT HUP
+
+if steam_unit_active; then
+    started_us="$(systemctl --user show steam-launcher.service -p ActiveEnterTimestampMonotonic --value 2>/dev/null || echo 0)"
+    if [[ "${started_us:-0}" -gt 0 ]]; then
+        now_us="$(awk '{printf "%.0f", $1 * 1000000}' /proc/uptime)"
+        up_us=$(( now_us - started_us ))
+        if [[ "$up_us" -lt 20000000 ]]; then
+            wait_s=$(( (20000000 - up_us) / 1000000 + 1 ))
+            log "Steam iniciou recentemente; aguardando ${wait_s}s antes de parar..."
+            sleep "$wait_s"
+        fi
+    fi
+
+    log "Aplicando mask --runtime e parando steam-launcher.service..."
+    systemctl --user mask --runtime steam-launcher.service >> "$LOG_FILE" 2>&1 || true
+    STEAM_MASKED=1
+    systemctl --user stop steam-launcher.service >> "$LOG_FILE" 2>&1 || true
+
+    for _ in $(seq 1 20); do
+        if ! pgrep -u "$(id -u)" -x steam >/dev/null 2>&1 && \
+           ! pgrep -u "$(id -u)" -x steamwebhelper >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5
+    done
+
+    if pgrep -u "$(id -u)" -x steamwebhelper >/dev/null 2>&1; then
+        pkill -u "$(id -u)" -TERM -x steamwebhelper 2>/dev/null || true
+        sleep 1
+        pkill -u "$(id -u)" -KILL -x steamwebhelper 2>/dev/null || true
+    fi
+fi
+
+if [[ "$KEEP_MANGOAPP" != "1" ]] && systemctl --user is-active --quiet gamescope-mangoapp.service 2>/dev/null; then
+    systemctl --user stop gamescope-mangoapp.service 2>/dev/null || true
+    MANGO_STOPPED=1
+fi
+
+if [[ "$DISABLE_DECKY" == "1" && -x "$DECKY_HELPER" ]]; then
+    log "Desativando plugins do Decky Loader..."
+    DECKY_DISABLED=1
+    timeout 60 python3 "$DECKY_HELPER" disable >> "$LOG_FILE" 2>&1 || true
+fi
+
+if [[ "$CLOSE_DISCORD" == "1" ]]; then
+    close_discord_apps
+fi
+
+if [[ "$CLOSE_BROWSERS" == "1" ]]; then
+    close_browser_apps
+fi
+
+FREE_MB="$(awk '/MemAvailable/ {printf "%.0f", $2/1024}' /proc/meminfo)"
+log "Steam e plugins encerrados. RAM disponível: ${FREE_MB} MB"
+
+SCREEN=""
+for st in /sys/class/drm/card*-*/status; do
+    if [[ -r "$st" && "$(cat "$st" 2>/dev/null)" == "connected" ]]; then
+        SCREEN="$(head -n 1 "$(dirname "$st")/modes" 2>/dev/null || true)"
+        [[ -n "$SCREEN" ]] && break
+    fi
+done
+SCREEN="${SCREEN:-1920x1080}"
+if command -v xprop >/dev/null 2>&1; then
+    SCREEN_W="${SCREEN%x*}"
+    SCREEN_H="${SCREEN#*x}"
+    DISPLAY="$UI_DISPLAY" xprop -root -f GAMESCOPE_XWAYLAND_MODE_CONTROL 32c \
+        -set GAMESCOPE_XWAYLAND_MODE_CONTROL "1,${SCREEN_W},${SCREEN_H},1" 2>/dev/null || true
+    DISPLAY="$UI_DISPLAY" xprop -root -f GAMESCOPECTRL_BASELAYER_APPID 32co \
+        -set GAMESCOPECTRL_BASELAYER_APPID "$FOCUS_APPID" 2>/dev/null || true
+    log "Gamescope configurado para ${SCREEN_W}x${SCREEN_H} (focus appid=${FOCUS_APPID})"
+fi
+
+GAME_START_TS="$(date +%s)"
+log "Iniciando jogo '$GAME_NAME' em DISPLAY=$GAME_DISPLAY..."
+setsid python3 - "$SPEC_FILE" "$GAME_DISPLAY" "$FOCUS_APPID" > >(tee -a "$LOG_FILE" "$GAME_LOG_TMP" >/dev/null) 2>&1 <<'PYEOF' &
+import json, os, sys
+from pathlib import Path
+
+spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+game_display = sys.argv[2]
+focus_appid = sys.argv[3]
+
+argv = spec["argv"]
+cwd = spec.get("cwd") or ""
+env = dict(spec.get("env") or {})
+env["DISPLAY"] = game_display
+env.setdefault("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
+env.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
+env["STEAM_GAME"] = focus_appid
+
+if cwd and os.path.isdir(cwd):
+    os.chdir(cwd)
+
+os.execvpe(argv[0], argv, env)
+PYEOF
+GAME_PID=$!
+
+cat > "$STATE_DIR/active.json" <<EOF
+{"mode": "full", "name": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$GAME_NAME"), "appid": "$GAME_APPID", "game_pid": $GAME_PID, "supervisor_pid": $$}
+EOF
+
+log "Jogo iniciado (PID=$GAME_PID, PGID=$GAME_PID)"
+
+if [[ -x "$OVERLAY_BIN" ]]; then
+    OVERLAY_ARGS=(
+        --game-pid "$GAME_PID"
+        --game-pgid "$GAME_PID"
+        --game-name "$GAME_NAME"
+        --steam-gameid "$STEAM_GAMEID"
+        --game-display "$GAME_DISPLAY"
+        --focus-appid "$FOCUS_APPID"
+        --screenshot-helper "$SCREENSHOT_HELPER"
+    )
+    if [[ "$KEEP_MANGOAPP" == "1" && -n "${MANGOHUD_CONFIGFILE:-}" ]]; then
+        OVERLAY_ARGS+=(--mango-file "$MANGOHUD_CONFIGFILE")
+    fi
+    if [[ -n "$CGROUP_PROCS" ]]; then
+        OVERLAY_ARGS+=(--cgroup-procs "$CGROUP_PROCS" --supervisor-pid "$$")
+    fi
+
+    DISPLAY="$UI_DISPLAY" "$OVERLAY_BIN" "${OVERLAY_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
+    OVERLAY_PID=$!
+    log "Overlay leve iniciado (PID=$OVERLAY_PID)"
+else
+    log "AVISO: overlay não encontrado em $OVERLAY_BIN"
+fi
+
+wait "$GAME_PID" || true
+GAME_ELAPSED=$(( $(date +%s) - GAME_START_TS ))
+log "Processo principal do jogo (PID=$GAME_PID) encerrou após ${GAME_ELAPSED}s."
+
+if [[ "$GAME_ELAPSED" -lt 25 ]] && grep -qiE "SteamAPI_Init\(\).*failed|Steam init failed" "$GAME_LOG_TMP" 2>/dev/null; then
+    log "DETECTADO: '$GAME_NAME' exigiu o cliente Steam ativo (SteamAPI_Init). Recomendado: Modo Híbrido."
+    python3 - "$NOTICE_FILE" "$GAME_APPID" "$GAME_NAME" <<'PYEOF'
+import json, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({
+    "appid": sys.argv[2],
+    "name": sys.argv[3],
+    "reason": "steam_api_required",
+    "message": f"'{sys.argv[3]}' exigiu a Steam aberta (SteamAPI_Init). Troque para Modo Híbrido no Decky Lite.",
+    "ts": int(time.time()),
+}, ensure_ascii=False), encoding="utf-8")
+PYEOF
+fi
+
+has_remaining_game_procs() {
+    [[ -n "$CGROUP_PROCS" && -r "$CGROUP_PROCS" ]] || return 1
+    local pid comm
+    while read -r pid; do
+        [[ -z "$pid" ]] && continue
+        [[ "$pid" == "$$" || "$pid" == "$OVERLAY_PID" ]] && continue
+        comm="$(cat "/proc/$pid/comm" 2>/dev/null || true)"
+        case "$comm" in
+            ""|tee|wineserver|pressure-vessel|srt-bwrap|dbus-daemon|xdg-dbus-proxy) continue ;;
+        esac
+        return 0
+    done < "$CGROUP_PROCS"
+    return 1
+}
+
+if has_remaining_game_procs; then
+    log "Processos filhos do jogo ainda ativos no cgroup; aguardando término..."
+    while has_remaining_game_procs; do
+        if [[ "$OVERLAY_PID" -gt 1 ]] && ! kill -0 "$OVERLAY_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 1
+    done
+    log "Todos os processos do jogo encerraram."
+fi

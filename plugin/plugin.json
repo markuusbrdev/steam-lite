@@ -1,0 +1,10 @@
+{
+  "name": "Decky Lite",
+  "author": "BC250 Community",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["performance", "ram", "bc250", "gamescope", "lite"],
+    "description": "Fecha a Steam e os plugins do Decky ao iniciar jogos marcados (Steam, Não-Steam, Emuladores e Heroic), liberando ~2–2,5 GB de RAM e mantendo apenas um menu leve (Home / F12)."
+  }
+}
