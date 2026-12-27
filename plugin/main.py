@@ -16,7 +16,7 @@ from typing import Any, Dict, List
 
 import decky
 
-PLUGIN_VERSION = "0.4.1"
+PLUGIN_VERSION = "0.4.2"
 GITHUB_REPO = "markuusbrdev/steam-lite"
 RUNTIME_ASSET_NAME = "steam-lite-runtime-x86_64.tar.gz"
 RUNTIME_URLS = (
@@ -552,6 +552,22 @@ def _get_memory_and_status() -> Dict[str, Any]:
         and _version_tuple(runtime_version) < _version_tuple(PLUGIN_VERSION)
     )
 
+    # Self-healing: se não há sessão ativa do Decky Lite e o Steamcord ficou em estado T (SIGSTOP), retoma
+    session_active = _is_session_active() or (RUNTIME_DIR / "steam-lite/active.json").is_file()
+    if not session_active:
+        try:
+            for proc in Path("/proc").iterdir():
+                if not proc.name.isdigit():
+                    continue
+                cmdline = (proc / "cmdline").read_text(encoding="utf-8", errors="ignore")
+                if "homebrew/plugins/Steamcord/main.py" in cmdline:
+                    status_txt = (proc / "status").read_text(encoding="utf-8", errors="ignore")
+                    if "State:\tT" in status_txt:
+                        os.kill(int(proc.name), 18)  # SIGCONT
+                        decky.logger.info("Self-healing: Steamcord retomado após parada inesperada.")
+        except Exception:
+            pass
+
     return {
         "plugin_version": PLUGIN_VERSION,
         "runtime_version": runtime_version,
@@ -570,7 +586,7 @@ def _get_memory_and_status() -> Dict[str, Any]:
         "legacy_dropin": legacy_dropin,
         "greenvapor_detected": greenvapor_detected,
         "service_ready": service_ready,
-        "session_active": _is_session_active(),
+        "session_active": session_active,
         "wrapper_path": str(WRAPPER_BIN),
         "settings": {
             "disable_decky_plugins": disable_decky,

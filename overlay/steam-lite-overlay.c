@@ -41,7 +41,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
-#define STEAM_LITE_VERSION "0.4.1"
+#define STEAM_LITE_VERSION "0.4.2"
 #define MAX_EVDEV_DEVICES 64
 #define MAX_AUDIO_SINKS 16
 #define MAX_PROC_GROUPS 256

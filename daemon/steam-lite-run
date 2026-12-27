@@ -46,10 +46,26 @@ close_discord_apps() {
     uid="$(id -u)"
 
     # Pausa temporariamente o watchdog do plugin Steamcord (SIGSTOP) para ele não relançar
-    # o Vesktop 2 segundos depois — sem tocar no WebSocket do Decky Loader!
+    # o Vesktop durante o jogo — e sobe um guardião desacoplado via systemd-run que garante
+    # o SIGCONT mesmo se a Steam/reaper encerrar o steam-lite-run com SIGKILL ao clicar em "Sair do jogo".
     if pgrep -u "$uid" -f 'homebrew/plugins/Steamcord/main\.py' >/dev/null 2>&1; then
         pkill -u "$uid" -STOP -f 'homebrew/plugins/Steamcord/main\.py' 2>/dev/null || true
         STEAMCORD_PAUSED=1
+        env -u LD_PRELOAD systemctl --user reset-failed steam-lite-discord-guard.service 2>/dev/null || true
+        env -u LD_PRELOAD systemd-run --user --collect --quiet --no-block \
+            --unit=steam-lite-discord-guard \
+            /bin/sh -c '
+                parent_pid="$1"
+                uid="$2"
+                log_file="$3"
+                while kill -0 "$parent_pid" 2>/dev/null; do
+                    sleep 0.5
+                done
+                if pgrep -u "$uid" -f "homebrew/plugins/Steamcord/main\.py" >/dev/null 2>&1; then
+                    pkill -u "$uid" -CONT -f "homebrew/plugins/Steamcord/main\.py" 2>/dev/null || true
+                    printf "[%s] Guardião: Steamcord retomado após encerramento do jogo.\n" "$(date +%H:%M:%S)" >> "$log_file"
+                fi
+            ' sh "$$" "$uid" "$LOG_FILE" 2>/dev/null || true
     fi
 
     if systemctl --user is-active --quiet steamcord-vesktop.service 2>/dev/null || \
@@ -192,13 +208,13 @@ PYEOF
         cleanup_hybrid() {
             [[ "$HYBRID_CLEANED" == "1" ]] && return
             HYBRID_CLEANED=1
+            restore_discord_mask
             log "Encerrando Modo Híbrido de '$GAME_NAME'..."
 
             if [[ "$OVERLAY_PID" -gt 1 ]] && kill -0 "$OVERLAY_PID" 2>/dev/null; then
                 kill -TERM "$OVERLAY_PID" 2>/dev/null || true
             fi
             rm -f "$STATE_DIR/active.json"
-            restore_discord_mask
             log "=== Modo Híbrido encerrado ==="
         }
         trap cleanup_hybrid EXIT
@@ -453,6 +469,7 @@ restore_session() {
         vesktop_masked="$5"
         log_file="$6"
 
+        pkill -u "$(id -u)" -CONT -f "homebrew/plugins/Steamcord/main\.py" 2>/dev/null || true
         if [ "$vesktop_masked" = "1" ]; then
             systemctl --user unmask --runtime steamcord-vesktop.service >> "$log_file" 2>&1 || true
         fi
