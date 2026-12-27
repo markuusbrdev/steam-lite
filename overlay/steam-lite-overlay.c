@@ -41,7 +41,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
-#define STEAM_LITE_VERSION "0.4.0"
+#define STEAM_LITE_VERSION "0.4.1"
 #define MAX_EVDEV_DEVICES 64
 #define MAX_AUDIO_SINKS 16
 #define MAX_PROC_GROUPS 256
@@ -67,9 +67,6 @@ typedef struct {
     char path[300];
     int stick_y_dir; /* -1 up, 0 center, 1 down */
     int stick_x_dir; /* -1 left, 0 center, 1 right */
-    bool start_held;
-    bool l3_held;
-    bool r3_held;
     bool grabbed;
     bool dead;
 } InputDev;
@@ -1715,14 +1712,6 @@ int main(int argc, char **argv) {
                    rc == LIBEVDEV_READ_STATUS_SYNC) {
                 t = now_ms();
 
-                /* Rastreia Start + L3 / Start + R3 para atalho no controle no Modo Híbrido
-                 * (sem usar BTN_MODE/Home para nunca conflitar ou prender o chord layer da Steam) */
-                if (ev.type == EV_KEY) {
-                    if (ev.code == BTN_START) devs[i].start_held = (ev.value != 0);
-                    else if (ev.code == BTN_THUMBL) devs[i].l3_held = (ev.value != 0);
-                    else if (ev.code == BTN_THUMBR) devs[i].r3_held = (ev.value != 0);
-                }
-
                 /* Atalho global de Screenshot: tecla PrintScreen (KEY_SYSRQ) */
                 if (ev.type == EV_KEY && ev.value == 1 && ev.code == KEY_SYSRQ) {
                     if (t - last_shot_ms >= 800) {
@@ -1734,15 +1723,9 @@ int main(int argc, char **argv) {
 
                 /* Atalho global do Menu:
                  * - Modo Completo: Home/Guide/PS (BTN_MODE) ou F12
-                 * - Modo Híbrido: Start + L3, Start + R3, ou F12 no teclado (Home fica 100% livre p/ Steam) */
-                bool hybrid_pad_combo = cfg.hybrid_mode && ev.type == EV_KEY && ev.value == 1 &&
-                                        ((ev.code == BTN_THUMBL && devs[i].start_held) ||
-                                         (ev.code == BTN_START && devs[i].l3_held) ||
-                                         (ev.code == BTN_THUMBR && devs[i].start_held) ||
-                                         (ev.code == BTN_START && devs[i].r3_held));
-                bool is_menu_key = (ev.type == EV_KEY && ev.value == 1 &&
-                                    (ev.code == KEY_F12 || (!cfg.hybrid_mode && ev.code == BTN_MODE))) ||
-                                   hybrid_pad_combo;
+                 * - Modo Híbrido: menu desativado (somente alerta de RAM < 300 MB e PrintScreen) */
+                bool is_menu_key = !cfg.hybrid_mode && ev.type == EV_KEY && ev.value == 1 &&
+                                   (ev.code == KEY_F12 || ev.code == BTN_MODE);
                 if (is_menu_key) {
                     if (t - last_toggle_ms >= DEBOUNCE_MS) {
                         last_toggle_ms = t;

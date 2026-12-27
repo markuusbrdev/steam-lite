@@ -241,7 +241,7 @@ EOF
             fi
             env -u LD_PRELOAD DISPLAY="$UI_DISPLAY" "$OVERLAY_BIN" "${OVERLAY_ARGS[@]}" >> "$LOG_FILE" 2>&1 &
             OVERLAY_PID=$!
-            log "Overlay leve (Híbrido) iniciado (PID=$OVERLAY_PID — use Start+L3, Start+R3 ou F12)"
+            log "Monitor leve (Híbrido) iniciado (PID=$OVERLAY_PID — alerta RAM < 300 MB e PrintScr; menu apenas no Modo Completo)"
         fi
 
         wait "$GAME_PID"

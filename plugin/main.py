@@ -16,7 +16,7 @@ from typing import Any, Dict, List
 
 import decky
 
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.4.1"
 GITHUB_REPO = "markuusbrdev/steam-lite"
 RUNTIME_ASSET_NAME = "steam-lite-runtime-x86_64.tar.gz"
 RUNTIME_URLS = (

@@ -807,8 +807,8 @@ function Content() {
         for (const game of managedList) {
             const isHybrid = game.mode !== "full";
             const modeDesc = isHybrid
-                ? "Modo Híbrido (Steam/GreenVapor OK • Start+L3 / F12)"
-                : "Modo Completo (Fecha Steam • Home / F12)";
+                ? "Modo Híbrido (Steam/GreenVapor OK • Fecha apps em 2º plano)"
+                : "Modo Completo (Fecha Steam • Home / F12 = Menu)";
             managedRows.push(
                 h(
                     DFL.PanelSectionRow,
@@ -972,8 +972,8 @@ function Content() {
                 DFL.PanelSectionRow,
                 { key: "cfg-mango" },
                 h(DFL.ToggleField, {
-                    label: "Manter MangoHud no menu leve",
-                    description: "Permite ligar/desligar o MangoHud pelo menu Start+L3 / F12",
+                    label: "Manter MangoHud no menu leve (Modo Completo)",
+                    description: "Permite ligar/desligar o MangoHud pelo menu Home / F12",
                     checked: Boolean(s.keep_mangoapp),
                     onChange: (val) =>
                         onChangeSettings(
