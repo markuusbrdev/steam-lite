@@ -15,6 +15,8 @@ install -m 755 "$ROOT_DIR/overlay/steam-lite-overlay" "$LOCAL_BIN/steam-lite-ove
 install -m 755 "$ROOT_DIR/daemon/steam-lite-run" "$LOCAL_BIN/steam-lite-run"
 install -m 755 "$ROOT_DIR/daemon/steam-lite-decky.py" "$LOCAL_BIN/steam-lite-decky.py"
 install -m 755 "$ROOT_DIR/daemon/steam-lite-screenshot.py" "$LOCAL_BIN/steam-lite-screenshot.py"
+mkdir -p "$HOME/.local/share/steam-lite"
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/plugin/package.json" > "$HOME/.local/share/steam-lite/runtime-version"
 
 echo "=== [3/5] Limpando resquícios da v0.1 (compatibilidade com GreenVapor) ==="
 rm -f "$LOCAL_BIN/steam-lite-gate" "$LOCAL_BIN/steam-lite-launcher"
@@ -41,7 +43,7 @@ else
 fi
 
 echo ""
-echo "Instalação do Decky Lite v0.2.0 concluída com sucesso!"
+echo "Instalação do Decky Lite concluída com sucesso!"
 echo "- Reinicie o Decky Loader (sudo systemctl restart plugin_loader) ou reabra o Gaming Mode."
 echo "- Aperte Start em qualquer jogo na biblioteca -> 'Adicionar ao Decky Lite' (ou adicione via Home + A -> Decky Lite)."
 echo "- Durante o jogo, pressione Home (Xbox/PS/Nintendo) ou F12 para abrir o menu leve."

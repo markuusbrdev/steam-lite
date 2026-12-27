@@ -41,6 +41,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
+#define STEAM_LITE_VERSION "0.4.0"
 #define MAX_EVDEV_DEVICES 64
 #define MAX_AUDIO_SINKS 16
 #define MAX_PROC_GROUPS 256
@@ -1541,6 +1542,13 @@ int main(int argc, char **argv) {
     const char *home = getenv("HOME");
     snprintf(cfg.screenshot_helper, sizeof(cfg.screenshot_helper), "%s/.local/bin/steam-lite-screenshot.py",
              home ? home : "/home/deck");
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
+            printf("steam-lite-overlay %s\n", STEAM_LITE_VERSION);
+            return 0;
+        }
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--game-pid") == 0 && i + 1 < argc) {

@@ -19,6 +19,7 @@ const toaster = api.toaster;
 const definePlugin = (fn) => (...args) => fn(...args);
 
 const getStatus = callable("get_status");
+const installService = callable("install_service");
 const updateSettings = callable("update_settings");
 const getManagedGames = callable("get_managed_games");
 const saveManagedGame = callable("save_managed_game");
@@ -490,6 +491,7 @@ function Content() {
     const [installedGames, setInstalledGames] = SP_REACT.useState([]);
     const [managedMap, setManagedMap] = SP_REACT.useState(() => ({ ...store.managed }));
     const [loading, setLoading] = SP_REACT.useState(true);
+    const [installing, setInstalling] = SP_REACT.useState(false);
     const [busyAppId, setBusyAppId] = SP_REACT.useState(null);
     const [showPicker, setShowPicker] = SP_REACT.useState(false);
     const [search, setSearch] = SP_REACT.useState("");
@@ -575,6 +577,35 @@ function Content() {
         }
     };
 
+    const onInstallService = async () => {
+        setInstalling(true);
+        try {
+            toaster.toast({
+                title: "Decky Lite",
+                body: "Baixando e instalando serviço do GitHub...",
+            });
+            const res = await installService();
+            if (res && res.ok) {
+                toaster.toast({
+                    title: "Decky Lite",
+                    body: `Serviço v${res.version || ""} instalado com sucesso!${
+                        res.compiled_locally ? " (compilado localmente)" : ""
+                    }`,
+                });
+            } else {
+                toaster.toast({
+                    title: "Decky Lite — Erro",
+                    body: (res && res.error) || "Falha ao instalar serviço.",
+                });
+            }
+            await refreshAll();
+        } catch (err) {
+            toaster.toast({ title: "Decky Lite — Erro", body: String(err) });
+        } finally {
+            setInstalling(false);
+        }
+    };
+
     const onChangeSettings = async (
         nextDisableDecky,
         nextKeepMango,
@@ -615,9 +646,12 @@ function Content() {
             )
         );
     } else {
-        const readyText = status.service_ready
-            ? "Serviço pronto (segundo plano OK)"
-            : "Instalação incompleta — rode install.sh";
+        const verTag = status.runtime_version ? `v${status.runtime_version}` : `v${status.plugin_version || "0.4.0"}`;
+        const readyText = !status.service_ready
+            ? "Serviço não instalado"
+            : status.service_outdated
+            ? `Atualização disponível (${status.runtime_version} → ${status.plugin_version})`
+            : `Serviço pronto (${verTag})`;
 
         const detailsLines = [
             `RAM atual: ${status.used_mb} / ${status.total_mb} MB`,
@@ -638,7 +672,10 @@ function Content() {
                 h(
                     "div",
                     { style: { padding: "4px 0" } },
-                    h(StatusBadge, { ok: Boolean(status.service_ready), text: readyText }),
+                    h(StatusBadge, {
+                        ok: Boolean(status.service_ready && !status.service_outdated),
+                        text: readyText,
+                    }),
                     h(
                         "div",
                         {
@@ -655,6 +692,31 @@ function Content() {
             )
         );
 
+        if (!status.service_ready || status.service_outdated) {
+            statusRows.push(
+                h(
+                    DFL.PanelSectionRow,
+                    { key: "install-service-btn" },
+                    h(
+                        DFL.ButtonItem,
+                        {
+                            layout: "below",
+                            onClick: onInstallService,
+                            disabled: installing,
+                            description: !status.service_ready
+                                ? "Baixa e instala automaticamente do GitHub em ~/.local/bin (sem sudo)"
+                                : "Baixa a nova versão do serviço diretamente do GitHub",
+                        },
+                        installing
+                            ? "Instalando do GitHub..."
+                            : !status.service_ready
+                            ? "Instalar Serviço (1 clique)"
+                            : `Atualizar Serviço (v${status.plugin_version})`
+                    )
+                )
+            );
+        }
+
         if (!status.input_group_ok) {
             statusRows.push(
                 h(
@@ -663,7 +725,7 @@ function Content() {
                     h(
                         "div",
                         { style: { fontSize: "11px", color: "#ffd266" } },
-                        "Aviso: usuário fora do grupo 'input' (botão Home/F12 no menu leve pode não responder)."
+                        "Aviso: usuário fora do grupo 'input'. Rode: sudo usermod -aG input $USER e reinicie."
                     )
                 )
             );
@@ -921,6 +983,22 @@ function Content() {
                             Boolean(s.close_browsers)
                         ),
                 })
+            )
+        );
+        cfgRows.push(
+            h(
+                DFL.PanelSectionRow,
+                { key: "cfg-reinstall" },
+                h(
+                    DFL.ButtonItem,
+                    {
+                        layout: "below",
+                        onClick: onInstallService,
+                        disabled: installing,
+                        description: "Baixa e atualiza os binários do serviço direto da última Release no GitHub",
+                    },
+                    installing ? "Atualizando do GitHub..." : "Atualizar / Reinstalar Serviço (GitHub)"
+                )
             )
         );
     }

@@ -1,14 +1,28 @@
+import asyncio
 import grp
 import json
 import os
 import pwd
 import re
+import shutil
+import ssl
 import struct
 import subprocess
+import tarfile
+import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
 
 import decky
+
+PLUGIN_VERSION = "0.4.0"
+GITHUB_REPO = "markuusbrdev/steam-lite"
+RUNTIME_ASSET_NAME = "steam-lite-runtime-x86_64.tar.gz"
+RUNTIME_URLS = (
+    f"https://github.com/{GITHUB_REPO}/releases/latest/download/{RUNTIME_ASSET_NAME}",
+    f"https://github.com/{GITHUB_REPO}/releases/download/v{PLUGIN_VERSION}/{RUNTIME_ASSET_NAME}",
+)
 
 DECKY_USER = getattr(decky, "DECKY_USER", "deck") or "deck"
 USER_INFO = pwd.getpwnam(DECKY_USER)
@@ -25,6 +39,7 @@ SCREENSHOT_HELPER = LOCAL_BIN / "steam-lite-screenshot.py"
 CONFIG_DIR = USER_HOME / ".config/steam-lite"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 SHARE_DIR = USER_HOME / ".local/share/steam-lite"
+RUNTIME_VERSION_FILE = SHARE_DIR / "runtime-version"
 DISABLED_PLUGINS_FILE = SHARE_DIR / "plugins-disabled.json"
 NOTICE_FILE = SHARE_DIR / "last_notice.json"
 SYSTEMD_DROPIN_DIR = USER_HOME / ".config/systemd/user/steam-launcher.service.d"
@@ -236,6 +251,200 @@ def _load_steam_games() -> List[Dict[str, Any]]:
     return items
 
 
+def _detect_runtime_version() -> str:
+    if RUNTIME_VERSION_FILE.is_file():
+        try:
+            ver = RUNTIME_VERSION_FILE.read_text(encoding="utf-8").strip()
+            if ver:
+                return ver
+        except OSError:
+            pass
+    if OVERLAY_BIN.is_file() and os.access(OVERLAY_BIN, os.X_OK):
+        try:
+            out = subprocess.check_output(
+                [str(OVERLAY_BIN), "--version"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            ).strip()
+            parts = out.split()
+            if len(parts) >= 2:
+                return parts[-1]
+        except Exception:
+            pass
+    return ""
+
+
+def _version_tuple(v: str) -> tuple:
+    nums = re.findall(r"\d+", v or "")
+    return tuple(int(x) for x in nums[:3]) if nums else (0, 0, 0)
+
+
+def _download_file(url: str, dest: Path) -> None:
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        env = dict(os.environ)
+        env.pop("LD_LIBRARY_PATH", None)
+        proc = subprocess.run(
+            [
+                curl_bin, "-fsSL",
+                "--connect-timeout", "12",
+                "--max-time", "90",
+                "-H", "User-Agent: DeckyLite/" + PLUGIN_VERSION,
+                "-o", str(dest),
+                url,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=95,
+        )
+        if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 1024:
+            return
+        raise RuntimeError(proc.stderr.strip() or f"curl falhou (código {proc.returncode})")
+
+    ctx = None
+    for ca in ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"):
+        if os.path.isfile(ca):
+            ctx = ssl.create_default_context(cafile=ca)
+            break
+    req = urllib.request.Request(url, headers={"User-Agent": "DeckyLite/" + PLUGIN_VERSION})
+    with urllib.request.urlopen(req, timeout=60, context=ctx) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+    if not dest.is_file() or dest.stat().st_size <= 1024:
+        raise RuntimeError("Download vazio ou incompleto.")
+
+
+def _overlay_binary_works(bin_path: Path) -> bool:
+    if not bin_path.is_file():
+        return False
+    try:
+        os.chmod(bin_path, 0o755)
+        env = dict(os.environ)
+        env.pop("LD_LIBRARY_PATH", None)
+        res = subprocess.run(
+            [str(bin_path), "--version"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _install_service_from_github_sync() -> Dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="decky_lite_install_") as tmpdir:
+        tmp = Path(tmpdir)
+        archive = tmp / RUNTIME_ASSET_NAME
+
+        last_err = None
+        for url in RUNTIME_URLS:
+            try:
+                decky.logger.info(f"Baixando serviço Decky Lite de {url}...")
+                _download_file(url, archive)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                decky.logger.warning(f"Falha ao baixar {url}: {exc}")
+
+        if last_err is not None:
+            return {
+                "ok": False,
+                "error": f"Não foi possível baixar o serviço do GitHub: {last_err}",
+            }
+
+        extract_dir = tmp / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with tarfile.open(archive, "r:gz") as tf:
+                for member in tf.getmembers():
+                    mpath = Path(member.name)
+                    if mpath.is_absolute() or ".." in mpath.parts:
+                        raise RuntimeError(f"Caminho inválido no pacote: {member.name}")
+                tf.extractall(extract_dir)
+        except Exception as exc:
+            return {"ok": False, "error": f"Erro ao extrair pacote: {exc}"}
+
+        # Localiza pasta raiz (pode vir na raiz ou dentro de 1 subpasta)
+        src_root = extract_dir
+        if not (src_root / "steam-lite-run").is_file():
+            subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+            for sd in subdirs:
+                if (sd / "steam-lite-run").is_file():
+                    src_root = sd
+                    break
+
+        required = ("steam-lite-run", "steam-lite-decky.py", "steam-lite-screenshot.py")
+        missing = [f for f in required if not (src_root / f).is_file()]
+        if missing:
+            return {"ok": False, "error": f"Pacote incompleto (faltando: {', '.join(missing)})"}
+
+        overlay_src = src_root / "steam-lite-overlay"
+        compiled_locally = False
+        overlay_ok = _overlay_binary_works(overlay_src)
+        if not overlay_ok and (src_root / "steam-lite-overlay.c").is_file() and shutil.which("gcc") and shutil.which("make"):
+            decky.logger.info("Binário pré-compilado incompatível nesta distro; compilando localmente...")
+            env = dict(os.environ)
+            env.pop("LD_LIBRARY_PATH", None)
+            build = subprocess.run(
+                ["make", "-C", str(src_root), "clean", "all"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if build.returncode == 0 and _overlay_binary_works(overlay_src):
+                compiled_locally = True
+                overlay_ok = True
+            else:
+                decky.logger.warning(f"Compilação local falhou: {build.stderr.strip()}")
+
+        if not overlay_src.is_file():
+            return {"ok": False, "error": "Binário steam-lite-overlay ausente no pacote."}
+
+        LOCAL_BIN.mkdir(parents=True, exist_ok=True)
+        _fix_owner(LOCAL_BIN)
+        SHARE_DIR.mkdir(parents=True, exist_ok=True)
+        _fix_owner(SHARE_DIR)
+
+        for fname in ("steam-lite-run", "steam-lite-decky.py", "steam-lite-screenshot.py", "steam-lite-overlay"):
+            dst = LOCAL_BIN / fname
+            tmp_dst = LOCAL_BIN / f".{fname}.tmp"
+            shutil.copy2(src_root / fname, tmp_dst)
+            os.chmod(tmp_dst, 0o755)
+            _fix_owner(tmp_dst)
+            tmp_dst.replace(dst)
+            _fix_owner(dst)
+
+        version_str = PLUGIN_VERSION
+        ver_file = src_root / "VERSION"
+        if ver_file.is_file():
+            v = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if v:
+                version_str = v
+        RUNTIME_VERSION_FILE.write_text(version_str + "\n", encoding="utf-8")
+        _fix_owner(RUNTIME_VERSION_FILE)
+
+        # Limpa resquícios da v0.1 incompatíveis com GreenVapor
+        for old in (LOCAL_BIN / "steam-lite-gate", LOCAL_BIN / "steam-lite-launcher", LEGACY_DROPIN):
+            try:
+                if old.exists():
+                    old.unlink()
+            except OSError:
+                pass
+
+        decky.logger.info(f"Serviço Decky Lite v{version_str} instalado em {LOCAL_BIN} (compiled_locally={compiled_locally}).")
+        return {
+            "ok": True,
+            "version": version_str,
+            "compiled_locally": compiled_locally,
+            "overlay_works": overlay_ok,
+        }
+
+
 # ---------- System & Memory Status ----------
 
 def _user_in_input_group() -> bool:
@@ -335,7 +544,18 @@ def _get_memory_and_status() -> Dict[str, Any]:
         except Exception:
             last_notice = None
 
+    runtime_version = _detect_runtime_version()
+    service_ready = wrapper_ok and overlay_ok and decky_helper_ok and screenshot_helper_ok and not legacy_dropin
+    service_outdated = bool(
+        service_ready
+        and runtime_version
+        and _version_tuple(runtime_version) < _version_tuple(PLUGIN_VERSION)
+    )
+
     return {
+        "plugin_version": PLUGIN_VERSION,
+        "runtime_version": runtime_version,
+        "service_outdated": service_outdated,
         "total_mb": round(mem_total_kb / 1024),
         "used_mb": round((mem_total_kb - mem_avail_kb) / 1024),
         "steam_mb": steam_mb,
@@ -349,7 +569,7 @@ def _get_memory_and_status() -> Dict[str, Any]:
         "input_group_ok": input_group_ok,
         "legacy_dropin": legacy_dropin,
         "greenvapor_detected": greenvapor_detected,
-        "service_ready": wrapper_ok and overlay_ok and decky_helper_ok and screenshot_helper_ok and not legacy_dropin,
+        "service_ready": service_ready,
         "session_active": _is_session_active(),
         "wrapper_path": str(WRAPPER_BIN),
         "settings": {
@@ -368,13 +588,17 @@ def _get_memory_and_status() -> Dict[str, Any]:
 
 class Plugin:
     async def _main(self):
-        decky.logger.info("Decky Lite v0.3.0 carregado.")
+        decky.logger.info(f"Decky Lite v{PLUGIN_VERSION} carregado.")
 
     async def _unload(self):
         decky.logger.info("Decky Lite descarregado.")
 
     async def get_status(self) -> Dict[str, Any]:
         return _get_memory_and_status()
+
+    async def install_service(self) -> Dict[str, Any]:
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, _install_service_from_github_sync)
 
     async def update_settings(
         self,

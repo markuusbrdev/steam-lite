@@ -5,6 +5,9 @@ __pycache__/
 # Binário C compilado (gerado pelo Makefile / install.sh)
 overlay/steam-lite-overlay
 
+# Artefatos de release locais
+release-dist/
+
 # Arquivos temporários / backup
 *.tmp
 *.bak

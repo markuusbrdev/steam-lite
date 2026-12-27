@@ -33,11 +33,18 @@ Extensão criada para a sessão Steam Gamescope do **CachyOS Handheld** na **AMD
      - **Tirar Screenshot** (piscada na tela + notificação no canto, salva em `~/Imagens/<Nome do Jogo>` e registra na galeria da Steam)
      - **Fechar Jogo e Voltar para a Steam**
 
-## Instalação
+## Instalação (Recomendada — 100% pelo Gaming Mode)
+
+1. Baixe **`DeckyLite-v0.4.0.zip`** na aba [**Releases**](https://github.com/markuusbrdev/steam-lite/releases/latest) (ou copie o link direto do `.zip`).
+2. No Gaming Mode, abra **Decky Loader → Configurações → Desenvolvedor → Instalar Plugin a partir de ZIP** (ou **Instalar a partir de URL**) e selecione o `DeckyLite-v0.4.0.zip`.
+3. Abra o plugin **Decky Lite** no menu **Home + A** e clique em **"Instalar Serviço (1 clique)"** — o plugin baixa automaticamente o serviço da Release oficial no GitHub e instala em `~/.local/bin/` (sem precisar de `sudo` ou terminal).
+
+## Instalação manual (a partir do código-fonte)
 
 ```bash
 chmod +x install.sh uninstall.sh
 ./install.sh
+sudo systemctl restart plugin_loader
 ```
 
 ## Desinstalação
